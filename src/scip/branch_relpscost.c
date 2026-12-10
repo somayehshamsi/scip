@@ -31,6 +31,16 @@
  * @author Gioni Mexi
  * @author Marc Pfetsch
  * @author Krunal Patel
+ *
+ * Modified from SCIP 10.1.0 for "Probabilistic Lookahead Strong Branching with Domain Reductions" (Shamsi, Le Bodic
+ * and Ernst, CPAIOR 2027 submission):
+ *  - the stopping rule of the dynamic lookahead with the Int tree-size estimate, a prior from earlier nodes and the
+ *    value F_j of the domain reductions of the next candidate (dynamiclookestimator = 1);
+ *  - the adding rule, which may strong-branch candidates at nodes without strong branching to find domain
+ *    reductions (extrasb > 0);
+ *  - two fixes of the dynamic lookahead with the Geo estimate (Mexi et al., CPAIOR 2024).
+ * With the new parameters at their defaults, the search is that of SCIP 10.1.0. The unified rule of the paper is
+ *   dynamiclookahead = TRUE, dynamiclookestimator = 1, dynamiclookaheadquot = 0, extrasb = 2.
  */
 
 /*---+----1----+----2----+----3----+----4----+----5----+----6----+----7----+----8----+----9----+----0----+----1----+----2*/
@@ -107,6 +117,14 @@
 #define DEFAULT_DYNAMICLOOKAHEAD FALSE       /**< should we use a dynamic lookahead based on a tree size estimation of further strong branchings? */
 #define DEFAULT_MINSAMPLESIZE    10          /**< minimum sample size to estimate the tree size for dynamic lookahead */
 #define DEFAULT_DYNAMICLOOKDISTRIBUTION 1    /**< which distribution should be used for dynamic lookahead? 0=exponential, 1=Pareto, 2=log-normal */
+#define DEFAULT_DYNAMICLOOKESTIMATOR 0       /**< tree-size estimate of the dynamic lookahead: 0 = Geo (PL-SB, Mexi et al. 2024),
+                                              *   1 = Int, (2/ln 2) phi^G - 1, with the prior and F_j */
+#define DEFAULT_DYNAMICLOOKPRIORWEIGHT 2.0   /**< weight w (in candidates) of the prior from earlier nodes (Int only; 0: no prior) */
+#define DEFAULT_EXTRASB          0           /**< adding rule: at most this many candidates are strong-branched at a node
+                                              *   without strong branching (0: off) */
+#define DEFAULT_EXTRASBDEPTH     0.5         /**< adding rule: only at depth <= this fraction of the maximal depth so far */
+#define DEFAULT_EXTRASBQUOT      0.5         /**< adding rule: its LP iterations are at most this fraction of the node LP
+                                              *   iterations (plus EXTRASBITEROFS) */
 #define DEFAULT_RANDINITORDER    FALSE       /**< should slight perturbation of scores be used to break ties in the prior scores? */
 #define DEFAULT_USESMALLWEIGHTSITLIM FALSE   /**< should smaller weights be used for pseudo cost updates after hitting the LP iteration limit? */
 #define DEFAULT_DYNAMICWEIGHTS   TRUE        /**< should the weights of the branching rule be adjusted dynamically during solving based
@@ -121,6 +139,23 @@
 #define EXPONENTIALDISTRIBUTION 0
 #define PARETODISTRIBUTION 1
 #define LOGNORMALDISTRIBUTION 2
+
+/* tree-size estimates of the dynamic lookahead */
+#define GEOMEANESTIMATOR         0           /**< Geo: 2^(ceil(G/g)+1) - 1, g the largest geometric mean of the gains */
+#define INTEGRATEDESTIMATOR      1           /**< Int: (2/ln 2) phi^G - 1, phi the growth rate of the best candidate */
+
+/* growth rate, same scheme and tolerances as computeVarRatio() in treemodel.c */
+#define GROWTHRATE_LAGUERRETHRESHOLD 100.0   /**< maximum value of r/l at which Laguerre's method is used */
+#define GROWTHRATE_MAXITER       24          /**< maximum number of iterations to compute the growth rate */
+
+/* domain reductions of the next candidate (F_j) */
+#define FCRSIZE                  1000        /**< realised/predicted rises of the bound kept for F_j */
+#define FCRMAX                   100.0       /**< ratios are capped at this value */
+
+/* adding rule */
+#define EXTRASBWARMUP            20          /**< the first candidates of the run are strong-branched without the test */
+#define EXTRASBGAINCORRMIN       20          /**< fixings needed before the gain correction is applied */
+#define EXTRASBITEROFS           10000       /**< additional LP iterations allowed to the adding rule */
 
 /* shift for geometric mean of left and right gains */
 #define GEOMMEANSHIFT 0.01
@@ -179,6 +214,41 @@ struct SCIP_BranchruleData
    SCIP_Bool             dynamiclookahead;   /**< should we use a dynamic lookahead based on a tree size estimation of further strong branchings? */
    int                   dynamiclookdistribution; /**< which distribution should be used for dynamic lookahead? 0=exponential, 1=Pareto, 2=log-normal */
    int                   minsamplesize;      /**< minimum sample size to estimate the tree size for dynamic lookahead */
+   int                   dynamiclookestimator; /**< tree-size estimate of the dynamic lookahead (0: Geo, 1: Int) */
+   SCIP_Real             dynamiclookpriorweight; /**< weight w of the prior from earlier nodes (0: current node only) */
+   SCIP_Real             sumlogphi;          /**< current node: sum of ln(phi) over the finite growth rates */
+   SCIP_Real             minlogphi;          /**< current node: smallest ln(phi), i.e., ln(phi*) */
+   int                   nfinitephi;         /**< current node: number of finite growth rates */
+   int                   ninfinitephi;       /**< current node: number of infinite growth rates (a zero gain) */
+   SCIP_Real             poolsumlogphi;      /**< earlier nodes: sum of ln(phi) over the finite growth rates */
+   SCIP_Longint          poolnfinitephi;     /**< earlier nodes: number of finite growth rates */
+   SCIP_Longint          poolninfinitephi;   /**< earlier nodes: number of infinite growth rates */
+   int                   fcnvars;            /**< F_j: size of the per-variable counters (0: not allocated) */
+   int*                  fcn;                /**< F_j, per variable: strong branchings in this run */
+   int*                  fcf;                /**< F_j, per variable: ... with exactly one infeasible child (a fixing) */
+   int*                  fcc;                /**< F_j, per variable: ... with two infeasible children (a cut-off) */
+   SCIP_Real*            fcr;                /**< F_j: ring buffer of realised/predicted rises of the bound of fixings */
+   int                   fcrn;               /**< F_j: number of entries in fcr */
+   int                   fcrpos;             /**< F_j: next position in fcr */
+   SCIP_Longint          fcevals;            /**< F_j: strong branchings in this run */
+   SCIP_Longint          fcfix;              /**< F_j: ... with exactly one infeasible child */
+   SCIP_Longint          fccut;              /**< F_j: ... with two infeasible children */
+   int                   fcnextidx;          /**< F_j: loop position of the next candidate */
+   int*                  fccurinitcands;     /**< F_j: candidate order of the current loop */
+   SCIP_VAR**            fccurcands;         /**< F_j: branching candidates of the current loop */
+   SCIP_Real*            fccurfrac;          /**< F_j: their fractionalities */
+   int                   fccurninit;         /**< F_j: number of candidates in the current loop */
+   int                   extrasb;            /**< adding rule: maximal number of candidates per node (0: off) */
+   SCIP_Real             extrasbdepth;       /**< adding rule: only at depth <= this fraction of the maximal depth so far */
+   SCIP_Real             extrasbquot;        /**< adding rule: LP iterations at most this fraction of the node LP iterations */
+   SCIP_Longint          extrasblastnode;    /**< adding rule: last node at which it ran (it runs once per node) */
+   SCIP_Longint          nextrasbcands;      /**< adding rule: strong-branched candidates */
+   SCIP_Longint          nextrasbfixings;    /**< adding rule: fixings */
+   SCIP_Longint          nextrasbcutoffs;    /**< adding rule: nodes cut off */
+   SCIP_Longint          nextrasbits;        /**< adding rule: LP iterations (not part of SCIP's strong branching budget) */
+   SCIP_Real             xgpredsum;          /**< gain correction: sum of predicted rises of the bound over the fixings */
+   SCIP_Real             xgrealsum;          /**< gain correction: sum of realised rises of the bound over the fixings */
+   SCIP_Longint          xgn;                /**< gain correction: number of fixings */
    int                   degeneracyaware;    /**< should degeneracy be taken into account to update weights and skip strong branching? (0: off, 1: after root, 2: always) */
    int                   confidencelevel;    /**< The confidence level for statistical methods, between 0 (Min) and 4 (Max). */
    int*                  nlcount;            /**< array to store nonlinear count values */
@@ -861,6 +931,386 @@ SCIP_RETCODE updateMinMaxMeanGain(
    return SCIP_OKAY;
 }
 
+/*
+ * Int estimate, prior and domain reductions of the dynamic lookahead
+ *
+ * For a candidate with gains l <= r, the growth rate phi > 1 is the unique root of phi^(-l) + phi^(-r) = 1 (Le Bodic
+ * and Nemhauser 2017). The Int estimate of the tree below a node with gap G is (2/ln 2) phi^G - 1. Finite growth rates
+ * at a node are modelled as Pareto(1, alpha), i.e., ln(phi) ~ Exp(alpha), with an additional mass p_inf at
+ * phi = infinity (a zero gain). Strong branching on the next candidate saves V = c (1 - p_inf) D(phi*) nodes in
+ * expectation, c = 2/ln 2, D(phi*) = phi*^G - E[min(phi*, phi)^G], and it costs two nodes. With F_j, the expected
+ * saving from the domain reductions of the next candidate j is added. Everything is evaluated in log space, since
+ * phi^G overflows for realistic gaps.
+ */
+
+/** computes ln(phi) for the growth rate phi of a candidate with gains 0 < leftgain <= rightgain
+ *
+ *  This uses the same Laguerre / fixed-point scheme and tolerances as computeVarRatio() in treemodel.c, but without
+ *  the ratio cache in the variable history.
+ *
+ *  @return TRUE if the growth rate could be computed, FALSE if the iteration did not converge
+ */
+static
+SCIP_Bool computeLogGrowthRate(
+   SCIP*                 scip,               /**< SCIP data structure */
+   SCIP_Real             leftgain,           /**< smaller dual gain l > 0 */
+   SCIP_Real             rightgain,          /**< larger dual gain r >= l */
+   SCIP_Real*            logphi              /**< pointer to store ln(phi) */
+   )
+{
+   SCIP_Real ratio;
+   SCIP_Real newratio;
+   SCIP_Real r;
+   int iters;
+
+   assert(scip != NULL);
+   assert(leftgain > 0.0);
+   assert(rightgain >= leftgain);
+   assert(logphi != NULL);
+
+   /* scale the gains to (1, r) */
+   r = rightgain / leftgain;
+
+   /* symmetric gains: 2 phi^(-l) = 1, i.e., phi = 2^(1/l) */
+   if( r <= 1.0 )
+   {
+      *logphi = log(2.0) / leftgain;
+      return TRUE;
+   }
+
+   /* start at the lower bound 2^(1/r) of the root of x^r - x^(r-1) - 1 */
+   ratio = 1.0;
+   newratio = pow(2.0, 1.0 / r);
+
+   if( r <= GROWTHRATE_LAGUERRETHRESHOLD )
+   {
+      /* Laguerre's method; the epsilon is relaxed after 5 iterations as in treemodel.c */
+      for( iters = 0; ((iters <= 5 && !SCIPisEQ(scip, ratio, newratio)) ||
+              (iters > 5 && !SCIPisSumEQ(scip, ratio, newratio)))
+              && iters < GROWTHRATE_MAXITER && newratio > 1.0; iters++ )
+      {
+         SCIP_Real G;
+         SCIP_Real H;
+         SCIP_Real a;
+         SCIP_Real p;
+         SCIP_Real p1;
+         SCIP_Real p2;
+         SCIP_Real phir;
+
+         ratio = newratio;
+         phir = pow(ratio, r);
+         p = phir - phir / ratio - 1.0;
+         if( p != 0.0 ) /*lint !e777*/
+         {
+            p1 = (r * phir - (r - 1.0) * phir / ratio) / ratio;
+            p2 = (r * (r - 1.0) * phir - (r - 1.0) * (r - 2.0) * phir / ratio) / ratio / ratio;
+            G = p1 / p;
+            H = G * G - (p2 / p);
+            a = r / (G + (G >= 0.0 ? 1.0 : -1.0) * sqrt((r - 1.0) * (r * H - G * G)));
+            newratio = ratio - a;
+         }
+      }
+   }
+   else
+   {
+      /* fixed-point method; the epsilon is relaxed after 10 iterations as in treemodel.c */
+      for( iters = 0; ((iters <= 10 && !SCIPisEQ(scip, ratio, newratio)) ||
+              (iters > 10 && !SCIPisSumEQ(scip, ratio, newratio)))
+              && iters < GROWTHRATE_MAXITER && newratio > 1.0; iters++ )
+      {
+         ratio = newratio;
+         newratio = pow(1.0 - 1.0 / ratio, -1.0 / r);
+      }
+   }
+
+   if( iters < GROWTHRATE_MAXITER && newratio > 1.0 && ratio > 1.0 )
+   {
+      /* phi = upratio^(1/l), where upratio is the root for the scaled gains (1, r/l) */
+      *logphi = log1p(0.5 * (ratio + newratio) - 1.0) / leftgain;
+      return (*logphi > 0.0);
+   }
+
+   return FALSE;
+}
+
+/** ln(phi) of a candidate with gains mingain <= maxgain, or -1 if phi is infinite or cannot be computed */
+static
+SCIP_Real candLogGrowthRate(
+   SCIP*                 scip,               /**< SCIP data structure */
+   SCIP_Real             mingain,            /**< smaller gain */
+   SCIP_Real             maxgain             /**< larger gain */
+   )
+{
+   SCIP_Real logphi;
+
+   if( mingain < MINGAINTHRESHOLD || SCIPisRelGE(scip, maxgain, MAXGAINTHRESHOLD)
+      || !computeLogGrowthRate(scip, mingain, maxgain, &logphi) )
+      return -1.0;
+   return logphi;
+}
+
+/** updates the growth-rate statistics of the current node with a strong branching result */
+static
+void updateGrowthRateStats(
+   SCIP*                 scip,               /**< SCIP data structure */
+   SCIP_BRANCHRULEDATA*  branchruledata,     /**< branching rule data */
+   SCIP_Real             downgain,           /**< gain for branching downwards */
+   SCIP_Real             upgain              /**< gain for branching upwards */
+   )
+{
+   SCIP_Real leftgain;
+   SCIP_Real rightgain;
+   SCIP_Real logphi;
+
+   assert(branchruledata != NULL);
+
+   /* very large gains (e.g., an infeasible child without incumbent) are ignored, as for Geo */
+   if( SCIPisRelGE(scip, downgain, MAXGAINTHRESHOLD) || SCIPisRelGE(scip, upgain, MAXGAINTHRESHOLD) )
+      return;
+
+   leftgain = MIN(downgain, upgain);
+   rightgain = MAX(downgain, upgain);
+
+   /* a (numerically) zero gain gives an infinite growth rate: count it in the mass p_inf at infinity */
+   if( leftgain < MINGAINTHRESHOLD || !computeLogGrowthRate(scip, leftgain, rightgain, &logphi) )
+   {
+      ++branchruledata->ninfinitephi;
+      return;
+   }
+
+   ++branchruledata->nfinitephi;
+   branchruledata->sumlogphi += logphi;
+   branchruledata->minlogphi = MIN(branchruledata->minlogphi, logphi);
+}
+
+/** computes ln D(phi*) with D(phi*) = (phi*)^G - E[min(phi*, phi)^G] and phi ~ Pareto(1, alpha)
+ *
+ *  With u = ln(phi*) > 0 one has D = e^(G u) K, where
+ *
+ *     K = (1 - e^(-alpha u)) - alpha / (G - alpha) (e^(-alpha u) - e^(-G u))   if G != alpha,
+ *     K = (1 - e^(-alpha u)) - alpha u e^(-alpha u)                              if G == alpha,
+ *
+ *  and 0 <= K < 1. K is evaluated with expm1() to avoid cancellation.
+ *
+ *  @return ln D, or -SCIP_REAL_MAX if D is (numerically) zero
+ */
+static
+SCIP_Real logExpectedImprovement(
+   SCIP_Real             logphistar,         /**< u = ln(phi*) > 0 */
+   SCIP_Real             gap,                /**< gap G > 0 to be closed */
+   SCIP_Real             alpha               /**< Pareto shape parameter alpha > 0 */
+   )
+{
+   SCIP_Real a;
+   SCIP_Real b;
+   SCIP_Real k;
+   SCIP_Real u = logphistar;
+
+   assert(u > 0.0);
+   assert(gap > 0.0);
+   assert(alpha > 0.0);
+
+   a = -expm1(-alpha * u);
+
+   if( REALABS(gap - alpha) <= 1e-9 * MAX(gap, alpha) )
+      b = alpha * u * exp(-alpha * u);
+   else if( gap > alpha )
+      b = alpha / (gap - alpha) * exp(-alpha * u) * (-expm1(-(gap - alpha) * u));
+   else
+      b = alpha / (alpha - gap) * exp(-gap * u) * (-expm1(-(alpha - gap) * u));
+
+   k = a - b;
+
+   if( k <= 0.0 )
+      return -SCIP_REAL_MAX;
+
+   return gap * u + log(k);
+}
+
+/** log(e^a + e^b) without overflow */
+static
+SCIP_Real logAddExp(
+   SCIP_Real             a,                  /**< first log value */
+   SCIP_Real             b                   /**< second log value */
+   )
+{
+   if( a < b )
+   {
+      SCIP_Real t = a;
+      a = b;
+      b = t;
+   }
+   if( b <= -SCIP_REAL_MAX )
+      return a;
+   return a + log1p(exp(b - a));
+}
+
+/** predicted rise of the node bound if the candidate has one infeasible child: the smaller of its two predicted
+ *  gains, each pseudocost shrunk to the average of the run with the prior weight w: (n psi + w psi_avg) / (n + w) */
+static
+SCIP_Real fcShrunkGain(
+   SCIP*                 scip,               /**< SCIP data structure */
+   SCIP_BRANCHRULEDATA*  branchruledata,     /**< branching rule data */
+   SCIP_VAR*             var,                /**< candidate */
+   SCIP_Real             frac                /**< fractionality of its LP value */
+   )
+{
+   SCIP_Real w = MAX(branchruledata->dynamiclookpriorweight, 0.0);
+   SCIP_Real nd = SCIPgetVarPseudocostCount(scip, var, SCIP_BRANCHDIR_DOWNWARDS);
+   SCIP_Real nu = SCIPgetVarPseudocostCount(scip, var, SCIP_BRANCHDIR_UPWARDS);
+   SCIP_Real gd;
+   SCIP_Real gu;
+
+   if( nd + w <= 0.0 )
+      gd = SCIPgetAvgPseudocost(scip, 0.0 - frac);
+   else
+      gd = (nd * SCIPgetVarPseudocostVal(scip, var, 0.0 - frac) + w * SCIPgetAvgPseudocost(scip, 0.0 - frac)) / (nd + w);
+   if( nu + w <= 0.0 )
+      gu = SCIPgetAvgPseudocost(scip, 1.0 - frac);
+   else
+      gu = (nu * SCIPgetVarPseudocostVal(scip, var, 1.0 - frac) + w * SCIPgetAvgPseudocost(scip, 1.0 - frac)) / (nu + w);
+   return MAX(MIN(gd, gu), 0.0);
+}
+
+/** stopping rule with the Int estimate: continue strong branching iff V (+ F_j) > 2 */
+static
+SCIP_Bool continueStrongBranchingInt(
+   SCIP*                 scip,               /**< SCIP data structure */
+   SCIP_BRANCHRULEDATA*  branchruledata      /**< branching rule data */
+   )
+{
+   SCIP_Real gap;
+   SCIP_Real alpha;
+   SCIP_Real pinf;
+   SCIP_Real scale;
+   SCIP_Real logthreshold;
+   SCIP_Real logimprovement;
+   SCIP_Bool usepool;
+
+   assert(branchruledata != NULL);
+   assert(branchruledata->dynamiclookestimator == INTEGRATEDESTIMATOR);
+
+   /* with a positive prior weight, the candidates of all earlier nodes give the prior */
+   usepool = branchruledata->dynamiclookpriorweight > 0.0 && branchruledata->poolnfinitephi > 0
+      && branchruledata->poolsumlogphi > 0.0;
+
+   /* enough finite growth rates are needed to fit alpha (and at least one at this node for phi*) */
+   if( usepool )
+   {
+      if( branchruledata->nfinitephi < 1
+         || branchruledata->nfinitephi + branchruledata->poolnfinitephi < MAX(branchruledata->minsamplesize, 1) )
+         return TRUE;
+   }
+   else if( branchruledata->nfinitephi < MAX(branchruledata->minsamplesize, 1) )
+      return TRUE;
+
+   /* without a primal bound there is no gap to close; continue as usual */
+   if( SCIPisInfinity(scip, SCIPgetUpperbound(scip)) )
+      return TRUE;
+
+   gap = SCIPgetUpperbound(scip) - SCIPgetNodeLowerbound(scip, SCIPgetCurrentNode(scip));
+   if( SCIPisInfinity(scip, gap) || !SCIPisPositive(scip, gap) )
+      return TRUE;
+
+   if( branchruledata->sumlogphi <= 0.0 || branchruledata->minlogphi <= 0.0 )
+      return TRUE;
+
+   if( usepool )
+   {
+      SCIP_Real w = branchruledata->dynamiclookpriorweight;
+      SCIP_Real alphapool = (SCIP_Real) branchruledata->poolnfinitephi / branchruledata->poolsumlogphi;
+      SCIP_Real pinfpool = (SCIP_Real) branchruledata->poolninfinitephi
+         / (SCIP_Real) (branchruledata->poolninfinitephi + branchruledata->poolnfinitephi);
+
+      /* posterior mean of alpha under a Gamma prior with mean alphapool and shape w */
+      alpha = (w + (SCIP_Real) branchruledata->nfinitephi) / (w / alphapool + branchruledata->sumlogphi);
+
+      /* posterior mean of p_inf under a Beta prior with mean pinfpool and weight w */
+      pinf = (w * pinfpool + (SCIP_Real) branchruledata->ninfinitephi)
+         / (w + (SCIP_Real) (branchruledata->ninfinitephi + branchruledata->nfinitephi));
+   }
+   else
+   {
+      /* maximum likelihood estimates from the node alone */
+      alpha = (SCIP_Real) branchruledata->nfinitephi / branchruledata->sumlogphi;
+      pinf = (SCIP_Real) branchruledata->ninfinitephi
+         / (SCIP_Real) (branchruledata->ninfinitephi + branchruledata->nfinitephi);
+   }
+   assert(alpha > 0.0);
+   assert(pinf < 1.0);
+
+   /* leading constant c = 2/ln 2 of the Int estimate */
+   scale = 2.0 / log(2.0);
+
+   /* without F_j: continue iff c (1 - p_inf) D(phi*) > 2 */
+   logthreshold = log(2.0 / (scale * (1.0 - pinf)));
+   logimprovement = logExpectedImprovement(branchruledata->minlogphi, gap, alpha);
+
+   SCIPdebugMsg(scip, " -> Int lookahead: G=%g ln(phi*)=%g alpha=%g p_inf=%g ln D=%g threshold=%g\n",
+      gap, branchruledata->minlogphi, alpha, pinf, logimprovement, logthreshold);
+
+   if( branchruledata->fcnvars > 0 && branchruledata->fccurcands != NULL
+      && branchruledata->fcnextidx >= 0 && branchruledata->fcnextidx < branchruledata->fccurninit )
+   {
+      /* F_j: the next candidate j can also have one infeasible child (a fixing: the gap shrinks by its predicted gain
+       * g_j times a realised/predicted ratio drawn from the fixings of this run, saving phi*^G (1 - phi*^(-g_j r)) on
+       * average over the ratios r) or two (a cut-off: the whole phi*^G). Their probabilities come from the strong
+       * branchings on j, shrunk to the shares of this run with the prior weight w. */
+      int cj = branchruledata->fccurinitcands[branchruledata->fcnextidx];
+      SCIP_VAR* var = branchruledata->fccurcands[cj];
+      int idx = SCIPvarGetProbindex(var);
+      SCIP_Real w = MAX(branchruledata->dynamiclookpriorweight, 0.0);
+      SCIP_Real u = branchruledata->minlogphi;
+      SCIP_Real logtotal = (logimprovement <= -SCIP_REAL_MAX) ? -SCIP_REAL_MAX : log(1.0 - pinf) + logimprovement;
+      SCIP_Real pfixrun = branchruledata->fcevals > 0 ? (SCIP_Real) branchruledata->fcfix / (SCIP_Real) branchruledata->fcevals : 0.0;
+      SCIP_Real pcutrun = branchruledata->fcevals > 0 ? (SCIP_Real) branchruledata->fccut / (SCIP_Real) branchruledata->fcevals : 0.0;
+      SCIP_Real nj = 0.0;
+      SCIP_Real fj = 0.0;
+      SCIP_Real cjc = 0.0;
+      SCIP_Real pfix;
+      SCIP_Real pcut;
+      SCIP_Real g;
+
+      if( idx >= 0 && idx < branchruledata->fcnvars )
+      {
+         nj = (SCIP_Real) branchruledata->fcn[idx];
+         fj = (SCIP_Real) branchruledata->fcf[idx];
+         cjc = (SCIP_Real) branchruledata->fcc[idx];
+      }
+      pfix = (nj + w > 0.0) ? (fj + w * pfixrun) / (nj + w) : pfixrun;
+      pcut = (nj + w > 0.0) ? (cjc + w * pcutrun) / (nj + w) : pcutrun;
+      g = MIN(fcShrunkGain(scip, branchruledata, var, branchruledata->fccurfrac[cj]), gap);
+
+      if( pfix > 0.0 && g > 0.0 && u > 0.0 )
+      {
+         SCIP_Real mean = 0.0;
+         int k;
+         if( branchruledata->fcrn == 0 )
+            mean = -expm1(-u * g);
+         else
+         {
+            for( k = 0; k < branchruledata->fcrn; ++k )
+               mean += -expm1(-u * g * branchruledata->fcr[k]);
+            mean /= (SCIP_Real) branchruledata->fcrn;
+         }
+         if( mean > 0.0 )
+            logtotal = logAddExp(logtotal, log(pfix) + gap * u + log(mean));
+      }
+      if( pcut > 0.0 )
+         logtotal = logAddExp(logtotal, log(pcut) + gap * u);
+
+      /* continue iff c * (V + F_j) / c > 2 */
+      if( log(scale) + logtotal > log(2.0) )
+         return TRUE;
+   }
+   else if( logimprovement > logthreshold )
+      return TRUE;
+
+   SCIPdebugMsg(scip, " -> Stopped by the Int lookahead\n");
+
+   return FALSE;
+}
+
 /** compute the depth of the tree with the assumption that left and right dual gains are equal */
 static
 SCIP_Real strongBranchingDepth(
@@ -982,8 +1432,10 @@ SCIP_Real expectedTreeSize(
          }
          if (ptotal + pnotbetter <= 1.0)
          {
-            /* Compute expected size of the improved tree based on improved depth, considering the probability of this improvement. */
-            improvedtree = strongBranchingTreeSize(currentdepth - 1) * p;
+            /* Compute expected size of the improved tree based on improved depth, considering the probability of this improvement.
+             * Note: 'depth' (not 'currentdepth'), since p is the probability that the next candidate reaches depth-1
+             * (Theorem 1 of Mexi et al. 2024; their original experimental implementation also used depth - 1). */
+            improvedtree = strongBranchingTreeSize((SCIP_Real) depth - 1.0) * p;
          }
          else
             improvedtree = 0.0;
@@ -1019,6 +1471,7 @@ static
 SCIP_Bool continueStrongBranchingTreeSizeEstimation(
    SCIP*                 scip,               /**< SCIP data structure */
    SCIP_BRANCHRULEDATA*  branchruledata,     /**< branching rule data */
+   int                   candidx,            /**< position of the next candidate in the loop */
    SCIP_Real             lookahead,          /**< lookahead value */
    SCIP_Real             maxlookahead        /**< maximum lookahead value */
    )
@@ -1039,9 +1492,16 @@ SCIP_Bool continueStrongBranchingTreeSizeEstimation(
    if (!branchruledata->dynamiclookahead)
       return TRUE;
 
+   /* the next candidate, for F_j */
+   branchruledata->fcnextidx = candidx;
+
    /* compute the expected tree size after reaching a min lookahaead */
    if( lookahead < branchruledata->dynamiclookaheadquot * maxlookahead)
       return TRUE;
+
+   /* Int estimate (with prior and F_j) */
+   if( branchruledata->dynamiclookestimator == INTEGRATEDESTIMATOR )
+      return continueStrongBranchingInt(scip, branchruledata);
 
    /* if we do not have a large enough sample to estimate the tree size we continue with strong branching */
    if ( branchruledata->currndualgains < branchruledata->minsamplesize )
@@ -1167,6 +1627,217 @@ SCIP_Bool needsStrongBranching(
                branchcand, 1 - branchcandfrac, SCIP_BRANCHDIR_UPWARDS, clevel, TRUE) )
       return TRUE;
    return FALSE;
+}
+
+/*
+ * adding rule
+ */
+
+/** test of the adding rule for candidate j: strong-branch j if F~_j >= c
+ *
+ *  Under the model, the tree below the node has S = (2/ln 2) phi^G nodes (Int), with phi the growth rate of the chosen
+ *  candidate from its pseudocosts and G the gap. If strong branching finds an infeasible child of j, the node bound
+ *  rises by about the smaller predicted gain g_j of j, which saves S (1 - phi^(-g_j)) nodes. F~_j is this saving times
+ *  p, the share of strong-branched candidates of the adding rule with an infeasible child so far. c is the cost of
+ *  strong branching on one candidate in nodes: the average LP iterations of the adding rule per candidate, divided by
+ *  the average LP iterations per node. With the gain correction, after EXTRASBGAINCORRMIN fixings, g_j is multiplied
+ *  by the ratio of the realised to the predicted rises of the bound of the earlier fixings of the adding rule. Before
+ *  the first incumbent and for the first EXTRASBWARMUP candidates of the run, every candidate passes.
+ */
+static
+SCIP_Bool extraSBTest(
+   SCIP*                 scip,               /**< SCIP data structure */
+   SCIP_BRANCHRULEDATA*  branchruledata,     /**< branching rule data */
+   SCIP_VAR*             bestvar,            /**< chosen candidate */
+   SCIP_Real             bestfrac,           /**< its fractional part */
+   SCIP_VAR*             var,                /**< candidate j */
+   SCIP_Real             frac,               /**< its fractional part */
+   SCIP_Real             lpobjval            /**< LP value of the node */
+   )
+{
+   SCIP_Real gap;
+   SCIP_Real logphi;
+   SCIP_Real g;
+   SCIP_Real log10s;
+   SCIP_Real saved;
+   SCIP_Real p;
+   SCIP_Real c;
+   SCIP_Real itsnode;
+
+   if( SCIPisInfinity(scip, SCIPgetCutoffbound(scip)) )
+      return TRUE;
+   if( branchruledata->nextrasbcands < EXTRASBWARMUP )
+      return TRUE;
+   gap = SCIPgetCutoffbound(scip) - lpobjval;
+   if( gap <= 0.0 )
+      return FALSE;
+   {
+      SCIP_Real d = SCIPgetVarPseudocostVal(scip, bestvar, 0.0 - bestfrac);
+      SCIP_Real u = SCIPgetVarPseudocostVal(scip, bestvar, 1.0 - bestfrac);
+      logphi = candLogGrowthRate(scip, MIN(d, u), MAX(d, u));
+   }
+   /* zero gain of the chosen candidate: the tree below the node is unbounded */
+   if( logphi < 0.0 )
+      return TRUE;
+   g = MIN(SCIPgetVarPseudocostVal(scip, var, 0.0 - frac), SCIPgetVarPseudocostVal(scip, var, 1.0 - frac));
+   /* gain correction */
+   if( branchruledata->xgn >= EXTRASBGAINCORRMIN && branchruledata->xgpredsum > 0.0 )
+      g *= branchruledata->xgrealsum / branchruledata->xgpredsum;
+   g = MIN(MAX(g, 0.0), gap);
+   /* log10 S, and the share 1 - phi^(-g) of the tree that a fixing saves */
+   log10s = (logphi * gap + log(2.0 / log(2.0))) / log(10.0);
+   saved = -expm1(-logphi * g);
+   if( log10s >= 300.0 )
+      return TRUE;
+   p = (SCIP_Real)(branchruledata->nextrasbfixings + branchruledata->nextrasbcutoffs + 1) / (SCIP_Real)(branchruledata->nextrasbcands + 2);
+   itsnode = (SCIP_Real)SCIPgetNNodeLPIterations(scip) / (SCIP_Real)MAX(SCIPgetNNodes(scip), 1);
+   c = ((SCIP_Real)branchruledata->nextrasbits / (SCIP_Real)MAX(branchruledata->nextrasbcands, 1)) / MAX(itsnode, 1.0);
+   return ( saved > 0.0 && log10(p * saved) + log10s >= log10(MAX(c, 1e-9)) );
+}
+
+/** adding rule at the current node */
+static
+SCIP_RETCODE extraStrongBranching(
+   SCIP*                 scip,               /**< SCIP data structure */
+   SCIP_BRANCHRULEDATA*  branchruledata,     /**< branching rule data */
+   SCIP_VAR**            vars,               /**< problem variables */
+   SCIP_VAR**            branchcands,        /**< branching candidates */
+   SCIP_Real*            branchcandssol,     /**< their LP values */
+   SCIP_Real*            branchcandsfrac,    /**< their fractional parts */
+   int                   nbranchcands,       /**< number of branching candidates */
+   SCIP_Real*            scores,             /**< their scores */
+   int                   bestcand,           /**< chosen candidate */
+   SCIP_Real             lpobjval,           /**< LP value of the node */
+   int                   inititer,           /**< iteration limit of strong branching */
+   SCIP_RESULT*          result              /**< pointer to the result of the execution */
+   )
+{
+   SCIP_Real* xscores;
+   int* xorder;
+   int* xinds = NULL;
+   SCIP_BOUNDTYPE* xtypes = NULL;
+   SCIP_Real* xbounds = NULL;
+   int nx = 0;
+   int k = MIN(branchruledata->extrasb, nbranchcands - 1);
+   SCIP_Longint xits0 = SCIPgetNStrongbranchLPIterations(scip);
+   SCIP_Longint xsols0 = SCIPgetNSolsFound(scip);
+   SCIP_DOMCHG* xdomchg;
+   int xnbc0;
+   SCIP_Bool xcutoff = FALSE;
+   int taken = 0;
+   int j;
+
+   branchruledata->extrasblastnode = SCIPnodeGetNumber(SCIPgetCurrentNode(scip));
+   xdomchg = SCIPnodeGetDomchg(SCIPgetCurrentNode(scip));
+   xnbc0 = (xdomchg != NULL) ? SCIPdomchgGetNBoundchgs(xdomchg) : 0;
+
+   /* candidates in decreasing order of score */
+   SCIP_CALL( SCIPallocBufferArray(scip, &xscores, nbranchcands) );
+   SCIP_CALL( SCIPallocBufferArray(scip, &xorder, nbranchcands) );
+   for( j = 0; j < nbranchcands; ++j )
+   {
+      xorder[j] = j;
+      xscores[j] = scores[j];
+   }
+   SCIPsortDownRealInt(xscores, xorder, nbranchcands);
+
+   SCIP_CALL( SCIPstartStrongbranch(scip, TRUE) );
+   for( j = 0; j < nbranchcands && taken < k; ++j )
+   {
+      SCIP_Real xdown;
+      SCIP_Real xup;
+      SCIP_Bool xdownvalid;
+      SCIP_Bool xupvalid;
+      SCIP_Longint xndd;
+      SCIP_Longint xndu;
+      SCIP_Bool xdi;
+      SCIP_Bool xui;
+      SCIP_Bool xdc;
+      SCIP_Bool xuc;
+      SCIP_Bool xlperror;
+      int xc = xorder[j];
+
+      if( xc == bestcand )
+         continue;
+      if( !extraSBTest(scip, branchruledata, branchcands[bestcand], branchcandsfrac[bestcand], branchcands[xc], branchcandsfrac[xc], lpobjval) )
+         continue;
+      ++taken;
+      SCIP_CALL( SCIPgetVarStrongbranchWithPropagation(scip, branchcands[xc], branchcandssol[xc], lpobjval, inititer,
+            branchruledata->maxproprounds, &xdown, &xup, &xdownvalid, &xupvalid, &xndd, &xndu, &xdi, &xui,
+            &xdc, &xuc, &xlperror, NULL, NULL) );
+      if( xlperror )
+         break;
+      ++branchruledata->nextrasbcands;
+
+      /* gain correction: realised rise of the bound (feasible child minus node) against the predicted one */
+      if( xdi != xui )
+      {
+         SCIP_Bool fvalid = xdi ? xupvalid : xdownvalid;
+         SCIP_Real fbound = xdi ? xup : xdown;
+         SCIP_Real pd = SCIPgetVarPseudocostVal(scip, branchcands[xc], 0.0 - branchcandsfrac[xc]);
+         SCIP_Real pu = SCIPgetVarPseudocostVal(scip, branchcands[xc], 1.0 - branchcandsfrac[xc]);
+         if( fvalid && !SCIPisInfinity(scip, REALABS(fbound)) )
+         {
+            SCIP_Real gap0 = SCIPisInfinity(scip, SCIPgetCutoffbound(scip)) ? SCIPinfinity(scip) : SCIPgetCutoffbound(scip) - lpobjval;
+            SCIP_Real greal = MAX(fbound - lpobjval, 0.0);
+            SCIP_Real gpred = MAX(MIN(pd, pu), 0.0);
+            if( !SCIPisInfinity(scip, gap0) )
+            {
+               greal = MIN(greal, gap0);
+               gpred = MIN(gpred, gap0);
+            }
+            branchruledata->xgrealsum += greal;
+            branchruledata->xgpredsum += gpred;
+            ++branchruledata->xgn;
+         }
+      }
+
+      if( xdi && xui )
+      {
+         xcutoff = TRUE;
+         break;
+      }
+      else if( xdi )
+      {
+         SCIP_CALL( addBdchg(scip, &xinds, &xtypes, &xbounds, &nx, SCIPvarGetProbindex(branchcands[xc]),
+               SCIP_BOUNDTYPE_LOWER, SCIPfeasCeil(scip, branchcandssol[xc])) );
+      }
+      else if( xui )
+      {
+         SCIP_CALL( addBdchg(scip, &xinds, &xtypes, &xbounds, &nx, SCIPvarGetProbindex(branchcands[xc]),
+               SCIP_BOUNDTYPE_UPPER, SCIPfeasFloor(scip, branchcandssol[xc])) );
+      }
+   }
+   SCIP_CALL( SCIPendStrongbranch(scip) );
+   branchruledata->nextrasbits += SCIPgetNStrongbranchLPIterations(scip) - xits0;
+
+   if( xcutoff || (SCIPgetNSolsFound(scip) > xsols0 && SCIPisGE(scip, lpobjval, SCIPgetCutoffbound(scip))) )
+   {
+      *result = SCIP_CUTOFF;
+      ++branchruledata->nextrasbcutoffs;
+   }
+   else
+   {
+      if( nx > 0 )
+      {
+         SCIP_CALL( applyBdchgs(scip, vars, xinds, xtypes, xbounds, nx, result) );
+         branchruledata->nextrasbfixings += nx;
+      }
+      /* bound changes of the node (ours, or from conflict analysis at the probing root): solve the node again */
+      xdomchg = SCIPnodeGetDomchg(SCIPgetCurrentNode(scip));
+      if( *result != SCIP_CUTOFF && ((xdomchg != NULL ? SCIPdomchgGetNBoundchgs(xdomchg) : 0) > xnbc0 || nx > 0) )
+      {
+         *result = SCIP_REDUCEDDOM;
+      }
+      else if( *result == SCIP_CUTOFF )
+         ++branchruledata->nextrasbcutoffs;
+   }
+   if( nx > 0 )
+      freeBdchgs(scip, &xinds, &xtypes, &xbounds, &nx);
+   SCIPfreeBufferArray(scip, &xorder);
+   SCIPfreeBufferArray(scip, &xscores);
+
+   return SCIP_OKAY;
 }
 
 /** execute reliability pseudo cost branching */
@@ -1378,7 +2049,7 @@ SCIP_RETCODE execRelpscost(
        */
       nlpiterationsquot = (SCIP_Longint)(branchruledata->sbiterquot * SCIPgetNNodeLPIterations(scip));
       maxnsblpiterations = nlpiterationsquot + branchruledata->sbiterofs + SCIPgetNRootStrongbranchLPIterations(scip);
-      nsblpiterations = SCIPgetNStrongbranchLPIterations(scip);
+      nsblpiterations = SCIPgetNStrongbranchLPIterations(scip) - branchruledata->nextrasbits;
       if( nsblpiterations > maxnsblpiterations || degeneracyfactor >= 10.0 )
          maxninitcands = 0;
 
@@ -1618,7 +2289,11 @@ SCIP_RETCODE execRelpscost(
             maxgains[c] = MAX(downgain, upgain);
 
             if( branchruledata->dynamiclookahead )
+            {
                SCIP_CALL( updateMinMaxMeanGain(scip, branchrule, downgain, upgain) );
+               if( branchruledata->dynamiclookestimator != GEOMEANESTIMATOR )
+                  updateGrowthRateStats(scip, branchruledata, downgain, upgain);
+            }
 
             SCIPdebugMsg(scip, " -> strong branching on variable <%s> already performed (down=%g (%+g), up=%g (%+g), pscostscore=%g)\n",
                SCIPvarGetName(branchcands[c]), down, downgain, up, upgain, pscostscore);
@@ -1756,7 +2431,17 @@ SCIP_RETCODE execRelpscost(
       bestuninitsbcand = -1;
       lookahead = 0.0;
 
-      for( i = 0; continueStrongBranchingLookahead(scip, i, ninitcands, lookahead, maxlookahead, nbdchgs, nbdconflicts, maxbdchgs, maxnsblpiterations) && continueStrongBranchingTreeSizeEstimation(scip, branchruledata, lookahead, maxlookahead); ++i )
+      /* the LP iterations of the adding rule are not part of SCIP's strong branching budget */
+      maxnsblpiterations += branchruledata->nextrasbits;
+
+      /* candidates of this loop, for F_j */
+      branchruledata->fccurinitcands = initcands;
+      branchruledata->fccurcands = branchcands;
+      branchruledata->fccurfrac = branchcandsfrac;
+      branchruledata->fccurninit = ninitcands;
+      branchruledata->fcnextidx = -1;
+
+      for( i = 0; continueStrongBranchingLookahead(scip, i, ninitcands, lookahead, maxlookahead, nbdchgs, nbdconflicts, maxbdchgs, maxnsblpiterations) && continueStrongBranchingTreeSizeEstimation(scip, branchruledata, i, lookahead, maxlookahead); ++i )
       {
          SCIP_Real down;
          SCIP_Real up;
@@ -1946,7 +2631,48 @@ SCIP_RETCODE execRelpscost(
          assert(upinf || !upconflict);
 
          if( branchruledata->dynamiclookahead )
+         {
             SCIP_CALL( updateMinMaxMeanGain(scip, branchrule, downgain, upgain) );
+            if( branchruledata->dynamiclookestimator != GEOMEANESTIMATOR )
+               updateGrowthRateStats(scip, branchruledata, downgain, upgain);
+
+            /* F_j: per-variable counts, and realised/predicted rise of the bound of each fixing (the prediction uses
+             * the pseudocosts before this strong branching updates them) */
+            if( branchruledata->fcnvars > 0 )
+            {
+               int fidx = SCIPvarGetProbindex(branchcands[c]);
+               ++branchruledata->fcevals;
+               if( fidx >= 0 && fidx < branchruledata->fcnvars )
+                  ++branchruledata->fcn[fidx];
+               if( downinf && upinf )
+               {
+                  ++branchruledata->fccut;
+                  if( fidx >= 0 && fidx < branchruledata->fcnvars )
+                     ++branchruledata->fcc[fidx];
+               }
+               else if( downinf || upinf )
+               {
+                  SCIP_Real fgap = SCIPgetCutoffbound(scip) - lpobjval;
+                  SCIP_Real fpred = fcShrunkGain(scip, branchruledata, branchcands[c], branchcandsfrac[c]);
+                  SCIP_Real freal = MAX(downinf ? upgain : downgain, 0.0);
+                  ++branchruledata->fcfix;
+                  if( fidx >= 0 && fidx < branchruledata->fcnvars )
+                     ++branchruledata->fcf[fidx];
+                  if( !SCIPisInfinity(scip, REALABS(fgap)) && fgap > 0.0 )
+                  {
+                     fpred = MIN(fpred, fgap);
+                     freal = MIN(freal, fgap);
+                  }
+                  if( fpred > 0.0 && branchruledata->fcr != NULL )
+                  {
+                     branchruledata->fcr[branchruledata->fcrpos] = MIN(freal / fpred, FCRMAX);
+                     branchruledata->fcrpos = (branchruledata->fcrpos + 1) % FCRSIZE;
+                     if( branchruledata->fcrn < FCRSIZE )
+                        ++branchruledata->fcrn;
+                  }
+               }
+            }
+         }
 
          /* @todo: store pseudo cost only for valid bounds?
           * depending on the user parameter choice of storesemiinitcosts, pseudo costs are also updated in single directions,
@@ -2258,6 +2984,22 @@ SCIP_RETCODE execRelpscost(
          }
       }
 
+      /* adding rule: at a node without strong branching (all candidates reliable), in the upper part of the tree,
+       * strong-branch up to extrasb candidates other than the chosen one, in decreasing order of score, to find
+       * domain reductions; they are applied, the pseudocosts are not updated, and the choice is otherwise unchanged */
+      if( branchruledata->extrasb > 0 && !initstrongbranching && *result == SCIP_DIDNOTRUN && allcolsinlp && !exactsolve
+         && propagate && nbranchcands > 1 && !SCIPinProbing(scip) && !SCIPinDive(scip)
+         && SCIPgetDepth(scip) <= branchruledata->extrasbdepth * SCIPgetMaxDepth(scip)
+         && SCIPnodeGetNumber(SCIPgetCurrentNode(scip)) != branchruledata->extrasblastnode )
+      {
+         /* its LP iterations are limited */
+         if( branchruledata->nextrasbits <= branchruledata->extrasbquot * SCIPgetNNodeLPIterations(scip) + EXTRASBITEROFS )
+         {
+            SCIP_CALL( extraStrongBranching(scip, branchruledata, vars, branchcands, branchcandssol, branchcandsfrac,
+                  nbranchcands, scores, bestcand, lpobjval, inititer, result) );
+         }
+      }
+
       /* free buffer for the lp gains and pseudocost scores */
       SCIPfreeBufferArray(scip, &scoresfromothers);
       SCIPfreeBufferArray(scip, &scoresfrompc);
@@ -2382,6 +3124,35 @@ SCIP_DECL_BRANCHINITSOL(branchInitsolRelpscost)
    branchruledata->nlcount = NULL;
    branchruledata->nlcountsize = 0;
    branchruledata->nlcountmax = 1;
+
+   /* F_j: counters of this run */
+   branchruledata->fcnvars = 0;
+   branchruledata->fcrn = 0;
+   branchruledata->fcrpos = 0;
+   branchruledata->fcevals = 0;
+   branchruledata->fcfix = 0;
+   branchruledata->fccut = 0;
+   branchruledata->fcnextidx = -1;
+   branchruledata->fccurcands = NULL;
+   if( branchruledata->dynamiclookahead && branchruledata->dynamiclookestimator == INTEGRATEDESTIMATOR && SCIPgetNVars(scip) > 0 )
+   {
+      branchruledata->fcnvars = SCIPgetNVars(scip);
+      SCIP_CALL( SCIPallocClearBlockMemoryArray(scip, &branchruledata->fcn, branchruledata->fcnvars) );
+      SCIP_CALL( SCIPallocClearBlockMemoryArray(scip, &branchruledata->fcf, branchruledata->fcnvars) );
+      SCIP_CALL( SCIPallocClearBlockMemoryArray(scip, &branchruledata->fcc, branchruledata->fcnvars) );
+      SCIP_CALL( SCIPallocClearBlockMemoryArray(scip, &branchruledata->fcr, FCRSIZE) );
+   }
+
+   /* gain correction: counters of this run */
+   branchruledata->xgpredsum = 0.0;
+   branchruledata->xgrealsum = 0.0;
+   branchruledata->xgn = 0;
+
+   /* the prior of the dynamic lookahead starts empty in every run */
+   branchruledata->poolsumlogphi = 0.0;
+   branchruledata->poolnfinitephi = 0;
+   branchruledata->poolninfinitephi = 0;
+
    assert(branchruledata->startrandseed >= 0);
 
    /* create a random number generator */
@@ -2392,6 +3163,25 @@ SCIP_DECL_BRANCHINITSOL(branchInitsolRelpscost)
 }
 
 
+/** initialization method of branching rule (called after problem was transformed) */
+static
+SCIP_DECL_BRANCHINIT(branchInitRelpscost)
+{  /*lint --e{715}*/
+   SCIP_BRANCHRULEDATA* branchruledata;
+
+   branchruledata = SCIPbranchruleGetData(branchrule);
+   assert(branchruledata != NULL);
+
+   /* adding rule: counters of this problem */
+   branchruledata->extrasblastnode = -1;
+   branchruledata->nextrasbcands = 0;
+   branchruledata->nextrasbfixings = 0;
+   branchruledata->nextrasbcutoffs = 0;
+   branchruledata->nextrasbits = 0;
+
+   return SCIP_OKAY;
+}
+
 /** solving process deinitialization method of branching rule (called before branch and bound process data is freed) */
 static
 SCIP_DECL_BRANCHEXITSOL(branchExitsolRelpscost)
@@ -2401,6 +3191,15 @@ SCIP_DECL_BRANCHEXITSOL(branchExitsolRelpscost)
    /* free memory in branching rule data */
    branchruledata = SCIPbranchruleGetData(branchrule);
    SCIPfreeBlockMemoryArrayNull(scip, &branchruledata->nlcount, branchruledata->nlcountsize);
+
+   if( branchruledata->fcnvars > 0 )
+   {
+      SCIPfreeBlockMemoryArrayNull(scip, &branchruledata->fcr, FCRSIZE);
+      SCIPfreeBlockMemoryArrayNull(scip, &branchruledata->fcc, branchruledata->fcnvars);
+      SCIPfreeBlockMemoryArrayNull(scip, &branchruledata->fcf, branchruledata->fcnvars);
+      SCIPfreeBlockMemoryArrayNull(scip, &branchruledata->fcn, branchruledata->fcnvars);
+      branchruledata->fcnvars = 0;
+   }
 
    /* free random number generator */
    SCIPfreeRandom(scip, &branchruledata->randnumgen);
@@ -2458,11 +3257,26 @@ SCIP_DECL_BRANCHEXECLP(branchExeclpRelpscost)
    branchruledata = SCIPbranchruleGetData(branchrule);
    assert(branchruledata != NULL);
 
+   /* add the growth rates of the previous call to the prior from earlier nodes */
+   branchruledata->poolsumlogphi += branchruledata->sumlogphi;
+   branchruledata->poolnfinitephi += branchruledata->nfinitephi;
+   branchruledata->poolninfinitephi += branchruledata->ninfinitephi;
+
+   /* reset the per-node statistics of the dynamic lookahead */
    branchruledata->maxmeangain = -SCIPinfinity(scip);
    branchruledata->minmeangain = SCIPinfinity(scip);
    branchruledata->sumlogmeangains = 0.0;
    branchruledata->logstdevgain = 0.0;
    branchruledata->nzerogains = 0;
+   /* these two are per-node as well (see their documentation), as in the original implementation of Mexi et al.
+    * (2024); otherwise, minsamplesize, the Pareto/exponential parameters and zeroprob of Geo mix per-node and
+    * cumulative counts after the root node */
+   branchruledata->currmeandualgain = 0.0;
+   branchruledata->currndualgains = 0;
+   branchruledata->sumlogphi = 0.0;
+   branchruledata->minlogphi = SCIP_REAL_MAX;
+   branchruledata->nfinitephi = 0;
+   branchruledata->ninfinitephi = 0;
 
    /* determine whether we should run filtering */
    runfiltering = ! branchruledata->nosymmetry && branchruledata->filtercandssym && SCIPgetSubscipDepth(scip) == 0 && ! SCIPinDive(scip) && ! SCIPinProbing(scip);
@@ -2538,6 +3352,36 @@ SCIP_RETCODE SCIPincludeBranchruleRelpscost(
    branchruledata->sumlogmeangains = 0.0;
    branchruledata->logstdevgain = 0.0;
    branchruledata->nzerogains = 0;
+   branchruledata->sumlogphi = 0.0;
+   branchruledata->minlogphi = SCIP_REAL_MAX;
+   branchruledata->nfinitephi = 0;
+   branchruledata->ninfinitephi = 0;
+   branchruledata->poolsumlogphi = 0.0;
+   branchruledata->poolnfinitephi = 0;
+   branchruledata->poolninfinitephi = 0;
+   branchruledata->fcnvars = 0;
+   branchruledata->fcn = NULL;
+   branchruledata->fcf = NULL;
+   branchruledata->fcc = NULL;
+   branchruledata->fcr = NULL;
+   branchruledata->fcrn = 0;
+   branchruledata->fcrpos = 0;
+   branchruledata->fcevals = 0;
+   branchruledata->fcfix = 0;
+   branchruledata->fccut = 0;
+   branchruledata->fcnextidx = -1;
+   branchruledata->fccurinitcands = NULL;
+   branchruledata->fccurcands = NULL;
+   branchruledata->fccurfrac = NULL;
+   branchruledata->fccurninit = 0;
+   branchruledata->extrasblastnode = -1;
+   branchruledata->nextrasbcands = 0;
+   branchruledata->nextrasbfixings = 0;
+   branchruledata->nextrasbcutoffs = 0;
+   branchruledata->nextrasbits = 0;
+   branchruledata->xgpredsum = 0.0;
+   branchruledata->xgrealsum = 0.0;
+   branchruledata->xgn = 0;
 
    /* include branching rule */
    SCIP_CALL( SCIPincludeBranchruleBasic(scip, &branchrule, BRANCHRULE_NAME, BRANCHRULE_DESC, BRANCHRULE_PRIORITY,
@@ -2550,6 +3394,7 @@ SCIP_RETCODE SCIPincludeBranchruleRelpscost(
    SCIP_CALL( SCIPsetBranchruleFree(scip, branchrule, branchFreeRelpscost) );
    SCIP_CALL( SCIPsetBranchruleInitsol(scip, branchrule, branchInitsolRelpscost) );
    SCIP_CALL( SCIPsetBranchruleExitsol(scip, branchrule, branchExitsolRelpscost) );
+   SCIP_CALL( SCIPsetBranchruleInit(scip, branchrule, branchInitRelpscost) );
    SCIP_CALL( SCIPsetBranchruleExecLp(scip, branchrule, branchExeclpRelpscost) );
 
    /* relpscost branching rule parameters */
@@ -2619,6 +3464,26 @@ SCIP_RETCODE SCIPincludeBranchruleRelpscost(
    SCIP_CALL( SCIPaddIntParam(scip, "branching/relpscost/dynamiclookdistribution",
          "which distribution should be used for dynamic lookahead? 0=exponential, 1=Pareto, 2=log-normal?",
          &branchruledata->dynamiclookdistribution, TRUE, DEFAULT_DYNAMICLOOKDISTRIBUTION, EXPONENTIALDISTRIBUTION, LOGNORMALDISTRIBUTION, NULL, NULL) );
+   SCIP_CALL( SCIPaddIntParam(scip, "branching/relpscost/dynamiclookestimator",
+         "tree-size estimate of the dynamic lookahead: 0 = Geo (PL-SB, Mexi et al. 2024), 1 = Int, (2/ln 2) phi^G - 1, "
+         "with the prior and the value of the domain reductions of the next candidate (dynamiclookdistribution only "
+         "applies to 0)",
+         &branchruledata->dynamiclookestimator, TRUE, DEFAULT_DYNAMICLOOKESTIMATOR, GEOMEANESTIMATOR, INTEGRATEDESTIMATOR,
+         NULL, NULL) );
+   SCIP_CALL( SCIPaddRealParam(scip, "branching/relpscost/dynamiclookpriorweight",
+         "dynamic lookahead with Int: weight w (in candidates) of the prior from the candidates of earlier nodes "
+         "(0: estimate from the current node only)",
+         &branchruledata->dynamiclookpriorweight, TRUE, DEFAULT_DYNAMICLOOKPRIORWEIGHT, 0.0, SCIP_REAL_MAX, NULL, NULL) );
+   SCIP_CALL( SCIPaddIntParam(scip, "branching/relpscost/extrasb",
+         "adding rule: at nodes without strong branching, strong-branch at most this many candidates other than the "
+         "chosen one whose expected saving from domain reductions exceeds the cost (0: off)",
+         &branchruledata->extrasb, TRUE, DEFAULT_EXTRASB, 0, INT_MAX, NULL, NULL) );
+   SCIP_CALL( SCIPaddRealParam(scip, "branching/relpscost/extrasbdepth",
+         "adding rule: only at nodes with depth <= this fraction of the maximal depth so far",
+         &branchruledata->extrasbdepth, TRUE, DEFAULT_EXTRASBDEPTH, 0.0, 1.0, NULL, NULL) );
+   SCIP_CALL( SCIPaddRealParam(scip, "branching/relpscost/extrasbquot",
+         "adding rule: its LP iterations are at most this fraction of the node LP iterations (plus 10000)",
+         &branchruledata->extrasbquot, TRUE, DEFAULT_EXTRASBQUOT, 0.0, SCIP_REAL_MAX, NULL, NULL) );
    SCIP_CALL( SCIPaddIntParam(scip,
          "branching/relpscost/inititer",
          "iteration limit for strong branching initializations of pseudo cost entries (0: auto)",
